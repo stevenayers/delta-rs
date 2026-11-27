@@ -923,6 +923,7 @@ async fn execute(
             id: SOURCE_COUNT_ID.into(),
             input: source,
             enable_pushdown: false,
+            maintains_input_order: false,
         }),
     });
 
@@ -1088,6 +1089,7 @@ async fn execute(
             id: TARGET_COUNT_ID.into(),
             input: target,
             enable_pushdown,
+            maintains_input_order: false,
         }),
     });
     let target = DataFrame::new(state.clone(), target);
@@ -1607,6 +1609,7 @@ async fn execute(
             id: OUTPUT_COUNT_ID.into(),
             input: merge_output,
             enable_pushdown: false,
+            maintains_input_order: false,
         }),
     });
 
@@ -1694,6 +1697,7 @@ async fn execute(
         None,
         should_cdc, // if true, write execution plan splits batches in [normal, cdc] data before writing
         None,
+        false,
     )
     .await?;
     if let Some(schema_metadata) = schema_action {

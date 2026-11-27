@@ -39,6 +39,7 @@ def write_deltalake(
     writer_properties: WriterProperties | None = ...,
     commit_properties: CommitProperties | None = ...,
     post_commithook_properties: PostCommitHookProperties | None = ...,
+    preserve_order: bool = ...,
 ) -> None: ...
 
 
@@ -59,6 +60,7 @@ def write_deltalake(
     writer_properties: WriterProperties | None = ...,
     commit_properties: CommitProperties | None = ...,
     post_commithook_properties: PostCommitHookProperties | None = ...,
+    preserve_order: bool = ...,
 ) -> None: ...
 
 
@@ -78,6 +80,7 @@ def write_deltalake(
     writer_properties: WriterProperties | None = None,
     commit_properties: CommitProperties | None = None,
     post_commithook_properties: PostCommitHookProperties | None = None,
+    preserve_order: bool = False,
 ) -> None:
     """Write to a Delta Lake table
 
@@ -105,6 +108,9 @@ def write_deltalake(
         writer_properties: Pass writer properties to the Rust parquet writer.
         commit_properties: properties of the transaction commit. If None, default values are used.
         post_commithook_properties: properties for the post commit hook. If None, default values are used.
+        preserve_order: If True, write rows in the order `data` yields them, so each data file holds a
+            consecutive run of the input (per partition). The data is not sorted. Cannot be combined
+            with a `predicate` on non-partition columns in overwrite mode.
     """
     table, table_uri = try_get_table_and_table_uri(table_or_uri, storage_options)
     if table is not None:
@@ -145,6 +151,7 @@ def write_deltalake(
             writer_properties=writer_properties,
             commit_properties=commit_properties,
             post_commithook_properties=post_commithook_properties,
+            preserve_order=preserve_order,
         )
     else:
         write_deltalake_rust(
@@ -163,4 +170,5 @@ def write_deltalake(
             writer_properties=writer_properties,
             commit_properties=commit_properties,
             post_commithook_properties=post_commithook_properties,
+            preserve_order=preserve_order,
         )

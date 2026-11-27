@@ -27,6 +27,7 @@ use super::metrics::SOURCE_COUNT_ID;
 use super::schema_evolution::try_cast_schema;
 use super::{SchemaMode, WriteError};
 use crate::datafile::DeltaWriterProperties;
+use crate::delta_datafusion::expr::fmt_expr_to_sql;
 use crate::delta_datafusion::logical::{LogicalPlanBuilderExt as _, MetricObserver};
 use crate::delta_datafusion::{
     DataFusionMixins, Expression, analyze_predicate_for_find_files, scan_files_where_matches,
@@ -101,6 +102,7 @@ pub(super) struct WritePreparationInput<'a> {
     pub(super) mode: SaveMode,
     pub(super) schema_mode: Option<SchemaMode>,
     pub(super) safe_cast: bool,
+    pub(super) preserve_order: bool,
     pub(super) partition_columns: Vec<String>,
     pub(super) predicate: Option<Expression>,
     pub(super) target_file_size: Option<Option<NonZeroU64>>,
@@ -278,6 +280,7 @@ pub(super) fn prepare_write(input: WritePreparationInput<'_>) -> DeltaResult<Pre
         mode,
         schema_mode,
         safe_cast,
+        preserve_order,
         partition_columns,
         predicate,
         target_file_size,
@@ -393,6 +396,7 @@ pub(super) fn prepare_write(input: WritePreparationInput<'_>) -> DeltaResult<Pre
             id: SOURCE_COUNT_ID.into(),
             input: source,
             enable_pushdown: false,
+            maintains_input_order: preserve_order,
         }),
     });
 
@@ -407,6 +411,16 @@ pub(super) fn prepare_write(input: WritePreparationInput<'_>) -> DeltaResult<Pre
     )?;
 
     let exact_validation = resolve_exact_validation(session, &insert_plan, predicate)?;
+    if preserve_order
+        && mode == SaveMode::Overwrite
+        && let Some(predicate) = &exact_validation
+        && !analyze_predicate_for_find_files(predicate.clone(), &partition_columns)?.partition_only
+    {
+        return Err(WriteError::PreserveOrderWithDataPredicate {
+            predicate: fmt_expr_to_sql(predicate)?,
+        }
+        .into());
+    }
 
     Ok(PreparedWrite {
         insert_plan,
@@ -896,6 +910,7 @@ mod tests {
             mode: SaveMode::Append,
             schema_mode: Some(SchemaMode::Merge),
             safe_cast: false,
+            preserve_order: false,
             partition_columns: vec![],
             predicate: None,
             target_file_size: None,
@@ -937,6 +952,7 @@ mod tests {
             mode: SaveMode::Overwrite,
             schema_mode: Some(SchemaMode::Overwrite),
             safe_cast: false,
+            preserve_order: false,
             partition_columns: vec![],
             predicate: None,
             target_file_size: None,
@@ -961,6 +977,7 @@ mod tests {
             mode: SaveMode::Overwrite,
             schema_mode: None,
             safe_cast: false,
+            preserve_order: false,
             partition_columns: vec![],
             predicate: Some(col("id").eq(lit("A")).into()),
             target_file_size: None,
@@ -996,6 +1013,7 @@ mod tests {
             mode: SaveMode::Append,
             schema_mode: None,
             safe_cast: false,
+            preserve_order: false,
             partition_columns: vec![],
             predicate: Some(col("id").eq(lit("A")).into()),
             target_file_size: None,
@@ -1034,6 +1052,7 @@ mod tests {
             mode: SaveMode::Append,
             schema_mode: None,
             safe_cast: false,
+            preserve_order: false,
             partition_columns: vec![],
             predicate: None,
             target_file_size: None,
@@ -1079,6 +1098,7 @@ mod tests {
             mode: SaveMode::Overwrite,
             schema_mode: None,
             safe_cast: false,
+            preserve_order: false,
             partition_columns: vec![],
             predicate: Some(col("id").eq(lit("missing")).into()),
             target_file_size: None,
@@ -1134,6 +1154,7 @@ mod tests {
             mode: SaveMode::Overwrite,
             schema_mode: None,
             safe_cast: false,
+            preserve_order: false,
             partition_columns: vec!["id".to_string()],
             predicate: Some(col("id").eq(lit("A")).into()),
             target_file_size: None,
@@ -1199,6 +1220,7 @@ mod tests {
             mode: SaveMode::Overwrite,
             schema_mode: None,
             safe_cast: false,
+            preserve_order: false,
             partition_columns: vec![],
             predicate: None,
             target_file_size: None,
@@ -1260,6 +1282,7 @@ mod tests {
             mode: SaveMode::Overwrite,
             schema_mode: None,
             safe_cast: false,
+            preserve_order: false,
             partition_columns: vec![],
             predicate: Some(col("value").eq(lit(3)).into()),
             target_file_size: None,

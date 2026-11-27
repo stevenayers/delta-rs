@@ -580,6 +580,7 @@ async fn execute(
             id: SOURCE_COUNT_ID.into(),
             input: files_scan.scan().clone(),
             enable_pushdown: false,
+            maintains_input_order: false,
         }),
     });
 
@@ -595,6 +596,7 @@ async fn execute(
             id: RESCUED_COUNT_ID.into(),
             input: rescued_data,
             enable_pushdown: false,
+            maintains_input_order: false,
         }),
     });
 

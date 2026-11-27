@@ -106,6 +106,31 @@ data = pa.table(
 write_deltalake(table_path, data, writer_properties=wp)
 ```
 
+## Keeping the input row order
+
+By default `write_deltalake` splits the input across several streams and writes
+them concurrently, so rows from different batches can end up interleaved in the
+data files. Pass `preserve_order=True` to write rows in the order `data` yields
+them:
+
+``` python
+write_deltalake("path/to/table", data, mode="append", preserve_order=True)
+```
+
+Each data file then holds one consecutive run of the input, in input order. For
+a partitioned table this holds per partition. Use it for data that is already
+sorted by a clustering key, so files and row groups cover non-overlapping key
+ranges and readers can skip them using min/max statistics.
+
+Limitations:
+
+- The data is not sorted for you.
+- Only the files of this write are affected. Reader order is not guaranteed,
+  and optimize, merge, update and delete may rewrite the files.
+- An overwrite with a `predicate` on a non-partition column raises an error.
+- Partitioned writes can be slower, up to about 2x in benchmarks when every
+  batch has rows for every partition. Unpartitioned writes are unaffected.
+
 ## Tuning writes with environment variables
 
 Writer memory and concurrency can be tuned with `DELTARS_*` environment

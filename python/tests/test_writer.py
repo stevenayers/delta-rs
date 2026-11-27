@@ -3416,6 +3416,93 @@ def test_writing_with_generator(tmp_path):
 
 
 @pytest.mark.pyarrow
+@pytest.mark.parametrize("partition_by", [None, "p"])
+def test_write_preserve_order_keeps_streamed_input_order(
+    tmp_path: pathlib.Path, partition_by: str | None
+):
+    """
+    Streamed input should land in the data files in the order it arrives
+    <https://github.com/delta-io/delta-rs/issues/4874>
+    """
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    batches, batch_rows, partitions = 128, 8192, 3
+    rows = batches * batch_rows
+    schema = pa.schema([("k", pa.int64()), ("p", pa.int32())])
+
+    def ordered_batches():
+        for start in range(0, rows, batch_rows):
+            keys = range(start, start + batch_rows)
+            yield pa.RecordBatch.from_arrays(
+                [
+                    pa.array(keys, pa.int64()),
+                    pa.array((k % partitions for k in keys), pa.int32()),
+                ],
+                schema=schema,
+            )
+
+    write_deltalake(
+        tmp_path,
+        pa.RecordBatchReader.from_batches(schema, ordered_batches()),
+        partition_by=partition_by,
+        target_file_size=512 * 1024,
+        preserve_order=True,
+    )
+
+    # read each file on its own, a table scan has no row order
+    files_by_partition: dict[int | None, list[list[int]]] = {}
+    for uri in DeltaTable(tmp_path).file_uris():
+        directory = pathlib.Path(uri).parent.name
+        partition = None if partition_by is None else int(directory.removeprefix("p="))
+        keys = pq.read_table(uri, columns=["k"]).column("k").to_pylist()
+        files_by_partition.setdefault(partition, []).append(keys)
+
+    expected_partitions = [None] if partition_by is None else list(range(partitions))
+    assert sorted(files_by_partition, key=str) == sorted(expected_partitions, key=str)
+    assert all(
+        len(partition_files) > 1 for partition_files in files_by_partition.values()
+    ), "expected several files per partition"
+    for partition, partition_files in files_by_partition.items():
+        # each file should be a consecutive run of the partition's rows
+        written = [k for keys in sorted(partition_files) for k in keys]
+        expected = [
+            k for k in range(rows) if partition is None or k % partitions == partition
+        ]
+        assert written == expected
+
+
+def test_write_preserve_order_rejects_predicate_on_data_column(
+    tmp_path: pathlib.Path,
+):
+    data = Table.from_pydict({"k": Array([0, 1, 2], DataType.int64())})
+
+    refusal = "preserve_order cannot be combined with an overwrite predicate"
+
+    # new table goes through write_to_deltalake
+    with pytest.raises(DeltaError, match=refusal):
+        write_deltalake(
+            tmp_path / "new",
+            data,
+            mode="overwrite",
+            predicate="k >= 0",
+            preserve_order=True,
+        )
+
+    # existing table goes through RawDeltaTable.write
+    existing_table = tmp_path / "existing"
+    write_deltalake(existing_table, data)
+    with pytest.raises(DeltaError, match=refusal):
+        write_deltalake(
+            existing_table,
+            data,
+            mode="overwrite",
+            predicate="k >= 0",
+            preserve_order=True,
+        )
+
+
+@pytest.mark.pyarrow
 def test_issue_3936_column_mapping(tmp_path: pathlib.Path):
     """
     <https://github.com/delta-io/delta-rs/issues/3936>

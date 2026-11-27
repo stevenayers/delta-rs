@@ -28,6 +28,7 @@ pub(crate) struct MetricObserverExec {
     id: String,
     metrics: ExecutionPlanMetricsSet,
     update: MetricObserverFunction,
+    maintains_input_order: bool,
 }
 
 impl MetricObserverExec {
@@ -37,6 +38,7 @@ impl MetricObserverExec {
             id,
             metrics: ExecutionPlanMetricsSet::new(),
             update: f,
+            maintains_input_order: false,
         }
     }
 
@@ -45,8 +47,20 @@ impl MetricObserverExec {
         inputs: &[Arc<dyn ExecutionPlan>],
         f: MetricObserverFunction,
     ) -> DataFusionResult<Arc<dyn ExecutionPlan>> {
+        Self::try_new_with_input_order(id, inputs, f, false)
+    }
+
+    pub fn try_new_with_input_order(
+        id: String,
+        inputs: &[Arc<dyn ExecutionPlan>],
+        f: MetricObserverFunction,
+        maintains_input_order: bool,
+    ) -> DataFusionResult<Arc<dyn ExecutionPlan>> {
         match inputs {
-            [input] => Ok(Arc::new(MetricObserverExec::new(id, input.clone(), f))),
+            [input] => Ok(Arc::new(MetricObserverExec {
+                maintains_input_order,
+                ..MetricObserverExec::new(id, input.clone(), f)
+            })),
             _ => Err(datafusion::common::DataFusionError::External(Box::new(
                 DeltaTableError::Generic("MetricObserverExec expects only one child".into()),
             ))),
@@ -63,6 +77,7 @@ impl std::fmt::Debug for MetricObserverExec {
         f.debug_struct("MetricObserverExec")
             .field("id", &self.id)
             .field("metrics", &self.metrics)
+            .field("maintains_input_order", &self.maintains_input_order)
             .finish()
     }
 }
@@ -73,7 +88,11 @@ impl DisplayAs for MetricObserverExec {
         _: datafusion::physical_plan::DisplayFormatType,
         f: &mut std::fmt::Formatter,
     ) -> std::fmt::Result {
-        write!(f, "MetricObserverExec id={}", self.id)
+        write!(f, "MetricObserverExec id={}", self.id)?;
+        if self.maintains_input_order {
+            write!(f, ", maintains_input_order=true")?;
+        }
+        Ok(())
     }
 }
 
@@ -129,7 +148,12 @@ impl ExecutionPlan for MetricObserverExec {
         children: Vec<Arc<dyn ExecutionPlan>>,
         _options: ReplaceChildrenOptions,
     ) -> datafusion::common::Result<Arc<dyn ExecutionPlan>> {
-        MetricObserverExec::try_new(self.id.clone(), &children, self.update)
+        MetricObserverExec::try_new_with_input_order(
+            self.id.clone(),
+            &children,
+            self.update,
+            self.maintains_input_order,
+        )
     }
 
     fn with_new_children(
@@ -144,6 +168,10 @@ impl ExecutionPlan for MetricObserverExec {
 
     fn metrics(&self) -> Option<MetricsSet> {
         Some(self.metrics.clone_inner())
+    }
+
+    fn maintains_input_order(&self) -> Vec<bool> {
+        vec![self.maintains_input_order]
     }
 
     fn apply_expressions(
@@ -213,4 +241,40 @@ pub(crate) fn find_metric_node(
 
 pub(crate) fn get_metric(metrics: &MetricsSet, name: &str) -> usize {
     metrics.sum_by_name(name).map(|m| m.as_usize()).unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use arrow_schema::{DataType, Field, Schema};
+    use datafusion::physical_plan::empty::EmptyExec;
+
+    use super::*;
+
+    #[test]
+    fn test_metric_observer_reports_input_order_only_when_asked() {
+        let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int32, true)]));
+        let input: Arc<dyn ExecutionPlan> = Arc::new(EmptyExec::new(schema));
+
+        let observer =
+            MetricObserverExec::try_new("id".into(), std::slice::from_ref(&input), |_, _| {})
+                .unwrap();
+        assert_eq!(observer.maintains_input_order(), vec![false]);
+
+        let ordered = MetricObserverExec::try_new_with_input_order(
+            "id".into(),
+            std::slice::from_ref(&input),
+            |_, _| {},
+            true,
+        )
+        .unwrap();
+
+        // optimizer rebuilds nodes via replace_children, flag has to survive that
+        let rebuilt = ordered
+            .replace_children(
+                vec![input],
+                ReplaceChildrenOptions::new(ChildrenPropertiesMode::Recompute),
+            )
+            .unwrap();
+        assert_eq!(rebuilt.maintains_input_order(), vec![true]);
+    }
 }

@@ -36,7 +36,9 @@ use arrow::array::RecordBatch;
 use datafusion::catalog::{Session, TableProvider};
 use datafusion::common::Result;
 use datafusion::datasource::{MemTable, provider_as_source};
+use datafusion::execution::context::SessionState;
 use datafusion::logical_expr::{LogicalPlan, LogicalPlanBuilder, UNNAMED_TABLE};
+use datafusion::physical_plan::{ExecutionPlan, ExecutionPlanProperties};
 use delta_kernel::engine::arrow_conversion::TryIntoKernel as _;
 use delta_kernel::table_configuration::TableConfiguration;
 use delta_kernel::table_features::ColumnMappingMode;
@@ -73,6 +75,8 @@ pub(crate) mod execution;
 pub(crate) mod generated_columns;
 pub(crate) mod metrics;
 mod plan;
+#[cfg(test)]
+mod preserve_order_tests;
 pub(crate) mod schema_evolution;
 
 /// Back-compat re-export: the writer types moved to [`crate::datafile::writer`].
@@ -103,6 +107,16 @@ pub(crate) enum WriteError {
 
     #[error("Partition column(s) not found in write schema: {}", columns.join(", "))]
     MissingPartitionColumns { columns: Vec<String> },
+
+    #[error(
+        "preserve_order cannot be combined with an overwrite predicate on non-partition columns: `{predicate}`. Use a predicate on partition columns only, or write without preserve_order."
+    )]
+    PreserveOrderWithDataPredicate { predicate: String },
+
+    #[error(
+        "preserve_order needs an input that yields a single stream of rows, but the planned input has {partitions} partitions. Sort the input plan, or make it produce one partition."
+    )]
+    PreserveOrderMultiplePartitions { partitions: usize },
 }
 
 impl From<WriteError> for DeltaTableError {
@@ -161,6 +175,8 @@ pub struct WriteBuilder {
     schema_mode: Option<SchemaMode>,
     /// how to handle cast failures, either return NULL (safe=true) or return ERR (safe=false)
     safe_cast: bool,
+    /// write rows in the order the input yields them
+    preserve_order: bool,
     /// How the data files are encoded
     writer_properties: DeltaWriterProperties,
     /// Additional information to add to the commit
@@ -205,6 +221,7 @@ impl WriteBuilder {
             predicate: None,
             target_file_size: None,
             safe_cast: false,
+            preserve_order: false,
             schema_mode: None,
             writer_properties: DeltaWriterProperties::default(),
             commit_properties: CommitProperties::default(),
@@ -296,6 +313,18 @@ impl WriteBuilder {
     /// how to handle cast failures, either return NULL (safe=true) or return ERR (safe=false)
     pub fn with_cast_safety(mut self, safe: bool) -> Self {
         self.safe_cast = safe;
+        self
+    }
+
+    /// Write rows in the order the input yields them (default `false`).
+    ///
+    /// Each data file then holds a consecutive run of the input, in order (per partition for
+    /// partitioned tables). Doesn't sort anything, but a sort in the input plan is kept.
+    /// Input gets planned on a copy of the session with `target_partitions = 1`. Errors if
+    /// the input still has more than one partition, or on an overwrite with a replaceWhere
+    /// predicate on a non-partition column.
+    pub fn with_preserve_order(mut self, preserve_order: bool) -> Self {
+        self.preserve_order = preserve_order;
         self
     }
 
@@ -515,6 +544,32 @@ fn timestamp_ntz_into_timestamp_mismatch(
     })
 }
 
+/// Physical plan for the sink. With `preserve_order` it's planned on a copy of the session
+/// with `target_partitions = 1`, errors if that still leaves more than one output partition.
+async fn plan_sink_input(
+    session: &SessionState,
+    sink_plan: &LogicalPlan,
+    preserve_order: bool,
+) -> DeltaResult<Arc<dyn ExecutionPlan>> {
+    if !preserve_order {
+        return Ok(session.create_physical_plan(sink_plan).await?);
+    }
+
+    let mut planning_session = session.clone();
+    planning_session
+        .config_mut()
+        .options_mut()
+        .execution
+        .target_partitions = 1;
+    let plan = planning_session.create_physical_plan(sink_plan).await?;
+
+    let partitions = plan.output_partitioning().partition_count();
+    if partitions > 1 {
+        return Err(WriteError::PreserveOrderMultiplePartitions { partitions }.into());
+    }
+    Ok(plan)
+}
+
 impl std::future::IntoFuture for WriteBuilder {
     type Output = DeltaResult<DeltaTable>;
     type IntoFuture = BoxFuture<'static, Self::Output>;
@@ -566,6 +621,7 @@ impl std::future::IntoFuture for WriteBuilder {
                         mode: this.mode,
                         schema_mode: this.schema_mode,
                         safe_cast: this.safe_cast,
+                        preserve_order: this.preserve_order,
                         partition_columns: partition_columns.clone(),
                         predicate: this.predicate,
                         target_file_size: this.target_file_size,
@@ -611,9 +667,15 @@ impl std::future::IntoFuture for WriteBuilder {
                     let predicate_sql = exact_validation.as_ref().map(fmt_expr_to_sql).transpose()?;
                     let (sink_plan, contains_cdc, insert_marker_column) =
                         overwrite_plan.build_sink_plan()?;
-                    let source_plan = session.create_physical_plan(&sink_plan).await?;
+                    let source_plan =
+                        plan_sink_input(&session, &sink_plan, this.preserve_order).await?;
 
                     // Here we need to validate if the new data conforms to a predicate if one is provided
+                    if this.preserve_order && (contains_cdc || insert_marker_column.is_some()) {
+                        return Err(DeltaTableError::generic(
+                            "preserve_order cannot be combined with a write that rewrites existing rows",
+                        ));
+                    }
                     let (add_actions, _) = write_execution_plan_v2(
                         &table_config,
                         &session,
@@ -623,6 +685,7 @@ impl std::future::IntoFuture for WriteBuilder {
                         exact_validation,
                         contains_cdc,
                         insert_marker_column,
+                        this.preserve_order,
                     )
                     .await?;
 

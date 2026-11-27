@@ -26,6 +26,8 @@ const STRING_POOL: usize = 10_000;
 pub enum WritePath {
     /// High-level `DeltaTable::write` (the DataFusion write path).
     HighLevel,
+    /// High-level `DeltaTable::write` with `with_preserve_order(true)`.
+    HighLevelPreserveOrder,
     /// Low-level `RecordBatchWriter` (the direct parquet write path).
     RecordBatch,
 }
@@ -44,6 +46,7 @@ impl std::fmt::Debug for WriteParams {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let path = match self.path {
             WritePath::HighLevel => "write",
+            WritePath::HighLevelPreserveOrder => "write-preserve-order",
             WritePath::RecordBatch => "rbw",
         };
         let part = if self.partitions == 0 {
@@ -151,6 +154,9 @@ pub async fn run_write(
         WritePath::HighLevel => {
             table.write(batches).await?;
         }
+        WritePath::HighLevelPreserveOrder => {
+            table.write(batches).with_preserve_order(true).await?;
+        }
         WritePath::RecordBatch => {
             let mut table = table;
             let mut writer = RecordBatchWriter::for_table(&table)?;
@@ -181,6 +187,12 @@ pub fn write_cases() -> Vec<WriteParams> {
                 partitions,
                 batch_size: 8_192,
                 path: WritePath::HighLevel,
+            });
+            cases.push(WriteParams {
+                rows,
+                partitions,
+                batch_size: 8_192,
+                path: WritePath::HighLevelPreserveOrder,
             });
             cases.push(WriteParams {
                 rows,

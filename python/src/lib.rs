@@ -2116,7 +2116,8 @@ impl RawDeltaTable {
         configuration=None,
         writer_properties=None,
         commit_properties=None,
-        post_commithook_properties=None
+        post_commithook_properties=None,
+        preserve_order=false
     ))]
     fn write(
         &self,
@@ -2134,6 +2135,7 @@ impl RawDeltaTable {
         writer_properties: Option<PyWriterProperties>,
         commit_properties: Option<PyCommitProperties>,
         post_commithook_properties: Option<PyPostCommitHookProperties>,
+        preserve_order: bool,
     ) -> PyResult<()> {
         let table = py.detach(|| {
             let save_mode = mode.parse().map_err(PythonError::from)?;
@@ -2144,7 +2146,8 @@ impl RawDeltaTable {
                 // Take the Option<state> since it might be the first write,
                 // triggered through `write_to_deltalake`
             )
-            .with_save_mode(save_mode);
+            .with_save_mode(save_mode)
+            .with_preserve_order(preserve_order);
 
             let table_provider = to_lazy_table(maybe_lazy_cast_reader(
                 data.into_reader()?,
@@ -3055,6 +3058,7 @@ impl<'a, 'py> FromPyObject<'a, 'py> for PyCommitProperties {
     writer_properties=None,
     commit_properties=None,
     post_commithook_properties=None,
+    preserve_order=false,
 ))]
 fn write_to_deltalake(
     py: Python,
@@ -3073,6 +3077,7 @@ fn write_to_deltalake(
     writer_properties: Option<PyWriterProperties>,
     commit_properties: Option<PyCommitProperties>,
     post_commithook_properties: Option<PyPostCommitHookProperties>,
+    preserve_order: bool,
 ) -> PyResult<()> {
     let raw_table: DeltaResult<RawDeltaTable> = py.detach(|| {
         let options = storage_options.clone().unwrap_or_default();
@@ -3107,6 +3112,7 @@ fn write_to_deltalake(
         writer_properties,
         commit_properties,
         post_commithook_properties,
+        preserve_order,
     )
 }
 

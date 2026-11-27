@@ -101,6 +101,7 @@ pub(crate) struct MetricObserver {
     pub id: String,
     pub input: LogicalPlan,
     pub enable_pushdown: bool,
+    pub maintains_input_order: bool,
 }
 
 impl UserDefinedLogicalNodeCore for MetricObserver {
@@ -147,6 +148,7 @@ impl UserDefinedLogicalNodeCore for MetricObserver {
             id: self.id.clone(),
             input: inputs[0].clone(),
             enable_pushdown: self.enable_pushdown,
+            maintains_input_order: self.maintains_input_order,
         })
     }
 }

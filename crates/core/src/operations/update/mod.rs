@@ -345,6 +345,7 @@ async fn execute(
             id: UPDATE_COUNT_ID.into(),
             input,
             enable_pushdown: false,
+            maintains_input_order: false,
         }),
     });
 

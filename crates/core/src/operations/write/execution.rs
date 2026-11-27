@@ -9,6 +9,7 @@ use datafusion::logical_expr::{Expr, col, lit, when};
 use datafusion::physical_expr::expressions::col as physical_col;
 use datafusion::physical_plan::projection::ProjectionExec;
 use datafusion::physical_plan::repartition::RepartitionExec;
+use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
 use datafusion::physical_plan::{
     ExecutionPlan, ExecutionPlanProperties, Partitioning, SendableRecordBatchStream,
     execute_stream_partitioned,
@@ -393,7 +394,7 @@ pub(crate) async fn write_execution_plan_cdc(
     let plan = validated_plan(table_config, session, plan, None, false, None)?;
     let sink_config =
         WriteSinkConfig::new(table_config, object_store, props).with_path_prefix(CHANGE_DATA_DIR);
-    let (actions, _) = write_data_plan(session, plan, sink_config).await?;
+    let (actions, _) = write_data_plan(session, plan, sink_config, false).await?;
     Ok(actions
         .into_iter()
         .map(|action| match action {
@@ -419,6 +420,7 @@ pub(crate) async fn write_execution_plan(
         None,
         false,
         None,
+        false,
     )
     .await?;
     Ok(actions)
@@ -434,6 +436,7 @@ pub(crate) async fn write_execution_plan_v2(
     predicate: Option<Expr>,
     contains_cdc: bool,
     insert_marker_column: Option<String>,
+    preserve_order: bool,
 ) -> DeltaResult<(Vec<Action>, WriteExecutionPlanMetrics)> {
     let plan = validated_plan(
         table_config,
@@ -446,7 +449,7 @@ pub(crate) async fn write_execution_plan_v2(
     let sink_config = WriteSinkConfig::new(table_config, object_store, props);
 
     if !contains_cdc {
-        write_data_plan(session, plan, sink_config).await
+        write_data_plan(session, plan, sink_config, preserve_order).await
     } else {
         write_cdc_plan(session, plan, sink_config).await
     }
@@ -488,7 +491,7 @@ pub(crate) async fn write_exec_plan(
     if write_as_cdc {
         write_cdc_plan(session, exec, sink_config).await
     } else {
-        write_data_plan(session, exec, sink_config).await
+        write_data_plan(session, exec, sink_config, false).await
     }
 }
 
@@ -718,21 +721,20 @@ pub(crate) async fn write_streams_with_capacity(
     ))
 }
 
-/// Hash repartitions the plan by partition columns so each stream
+/// Hash repartitions the plan by partition columns into `streams` streams so each stream
 /// writes to disjoint Delta partitions.
 /// The output partition count is capped by `DELTARS_MAX_CONCURRENT_WRITERS`
 /// Returns the plan unchanged if there is only a single stream.
 fn repartition_by_partition_columns(
     plan: Arc<dyn ExecutionPlan>,
     partition_columns: &[String],
+    streams: usize,
 ) -> DeltaResult<Arc<dyn ExecutionPlan>> {
-    let original_count = plan.output_partitioning().partition_count();
-
-    if original_count <= 1 {
+    if streams <= 1 {
         return Ok(plan);
     }
 
-    let num_partitions = original_count.min(max_concurrent_writers());
+    let num_partitions = streams.min(max_concurrent_writers());
 
     let schema = plan.schema();
     let hash_exprs = partition_columns
@@ -745,10 +747,49 @@ fn repartition_by_partition_columns(
     )?))
 }
 
+/// Errors if an ordered plan has more than one output partition. Shouldn't happen, the
+/// write already rejects those at planning.
+fn ensure_single_ordered_stream(plan: &Arc<dyn ExecutionPlan>) -> DeltaResult<()> {
+    let partitions = plan.output_partitioning().partition_count();
+    if partitions > 1 {
+        return Err(DeltaTableError::generic(format!(
+            "a write plan that has to keep its row order has {partitions} output partitions"
+        )));
+    }
+    Ok(())
+}
+
+/// Yield before polling `stream` for each batch. A source that never returns `Pending`
+/// would otherwise keep the worker producing the next batch while the writer task it just
+/// woke is stuck waiting on the same thread.
+fn yield_before_each_batch(stream: SendableRecordBatchStream) -> SendableRecordBatchStream {
+    let schema = stream.schema();
+    let batches = futures::stream::unfold(stream, |mut stream| async move {
+        tokio::task::yield_now().await;
+        stream.next().await.map(|batch| (batch, stream))
+    });
+    Box::pin(RecordBatchStreamAdapter::new(schema, batches))
+}
+
+/// Streams of `plan`. A single ordered stream comes straight from the source, so it gets
+/// the yield wrapper.
+fn execute_sink_streams(
+    session: &dyn Session,
+    plan: Arc<dyn ExecutionPlan>,
+    preserve_order: bool,
+) -> DeltaResult<Vec<SendableRecordBatchStream>> {
+    let streams = execute_stream_partitioned(plan, session.task_ctx())?;
+    if preserve_order && streams.len() == 1 {
+        return Ok(streams.into_iter().map(yield_before_each_batch).collect());
+    }
+    Ok(streams)
+}
+
 async fn write_data_plan(
     session: &dyn Session,
     plan: Arc<dyn ExecutionPlan>,
     sink_config: WriteSinkConfig,
+    preserve_order: bool,
 ) -> DeltaResult<(Vec<Action>, WriteExecutionPlanMetrics)> {
     let WriteSinkConfig {
         partition_columns,
@@ -763,9 +804,13 @@ async fn write_data_plan(
         .with_random_prefix_length(random_prefix_length)
         .with_path_prefix(path_prefix);
 
+    if preserve_order {
+        ensure_single_ordered_stream(&plan)?;
+    }
+
     // For unpartitioned writes, centralize writer behavior through write_streams.
     if partition_columns.is_empty() {
-        let partition_streams = execute_stream_partitioned(plan, session.task_ctx())?;
+        let partition_streams = execute_sink_streams(session, plan, preserve_order)?;
         let scan_start = std::time::Instant::now();
         let (adds, stream_metrics) = write_streams(partition_streams, object_store, config).await?;
 
@@ -783,8 +828,18 @@ async fn write_data_plan(
         return Ok((actions, metrics));
     }
 
-    let plan = repartition_by_partition_columns(plan, &partition_columns)?;
-    let partition_streams = execute_stream_partitioned(plan, session.task_ctx())?;
+    // Hash repartition from a single input keeps row order per output. Cap here so a
+    // single stream is left as is
+    let streams = if preserve_order {
+        session
+            .config()
+            .target_partitions()
+            .min(max_concurrent_writers())
+    } else {
+        plan.output_partitioning().partition_count()
+    };
+    let plan = repartition_by_partition_columns(plan, &partition_columns, streams)?;
+    let partition_streams = execute_sink_streams(session, plan, preserve_order)?;
     let scan_start = std::time::Instant::now();
 
     // Split the global in-flight batch budget across the concurrent per-partition
@@ -1066,7 +1121,8 @@ async fn write_cdc_plan(
         return Ok((actions, metrics));
     }
 
-    let plan = repartition_by_partition_columns(plan, &partition_columns)?;
+    let streams = plan.output_partitioning().partition_count();
+    let plan = repartition_by_partition_columns(plan, &partition_columns, streams)?;
     let partition_streams = execute_stream_partitioned(plan, session.task_ctx())?;
     let scan_start = std::time::Instant::now();
     let mut join_set = JoinSet::new();

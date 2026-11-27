@@ -38,7 +38,7 @@ impl ExtensionPlanner for WriteMetricExtensionPlanner {
         if let Some(metric_observer) = node.as_any().downcast_ref::<MetricObserver>()
             && metric_observer.id.eq(SOURCE_COUNT_ID)
         {
-            return Ok(Some(MetricObserverExec::try_new(
+            return Ok(Some(MetricObserverExec::try_new_with_input_order(
                 SOURCE_COUNT_ID.into(),
                 physical_inputs,
                 |batch, metrics| {
@@ -46,6 +46,7 @@ impl ExtensionPlanner for WriteMetricExtensionPlanner {
                         .global_counter(SOURCE_COUNT_METRIC)
                         .add(batch.num_rows());
                 },
+                metric_observer.maintains_input_order,
             )?));
         }
         Ok(None)
